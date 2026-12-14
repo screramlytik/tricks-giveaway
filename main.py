@@ -3,252 +3,394 @@ import os
 import sqlite3
 import random
 import logging
-from datetime import datetime, timedelta, timezone
+import html
+import hashlib
+from datetime import datetime, timezone
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram.constants import ParseMode
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters,
 )
 
-TOKEN = os.getenv("BOT_TOKEN")
-DB = "giveaways.db"
-
 logging.basicConfig(level=logging.INFO)
-db = sqlite3.connect(DB, check_same_thread=False)
-db.execute("""CREATE TABLE IF NOT EXISTS participants (
-    chat_id INTEGER, giveaway_id INTEGER, user_id INTEGER,
-    PRIMARY KEY(chat_id, giveaway_id, user_id)
-)""")
-db.execute("""CREATE TABLE IF NOT EXISTS paid_messages (
-    chat_id INTEGER, message_id INTEGER,
-    PRIMARY KEY(chat_id, message_id)
-)""")
-db.commit()
+TOKEN = os.environ["BOT_TOKEN"]
+DB = "tricks_giveaway.db"
 
-giveaways = {}
-lucky = {}
+
+def connect():
+    return sqlite3.connect(DB)
+
+
+def setup_db():
+    with connect() as con:
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS giveaways (
+                chat_id INTEGER PRIMARY KEY,
+                prize TEXT,
+                ends_at REAL,
+                active INTEGER DEFAULT 1
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS participants (
+                chat_id INTEGER,
+                user_id INTEGER,
+                name TEXT,
+                PRIMARY KEY(chat_id, user_id)
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS lucky (
+                chat_id INTEGER PRIMARY KEY,
+                chance INTEGER,
+                active INTEGER DEFAULT 1
+            )
+        """)
+        con.execute("""
+            CREATE TABLE IF NOT EXISTS paid_messages (
+                chat_id INTEGER,
+                message_id INTEGER,
+                PRIMARY KEY(chat_id, message_id)
+            )
+        """)
 
 
 async def is_admin(update, context):
-    member = await context.bot.get_chat_member(
-        update.effective_chat.id, update.effective_user.id
-    )
-    return member.status in ("administrator", "creator")
+    if not update.effective_user or not update.effective_chat:
+        return False
+    try:
+        member = await context.bot.get_chat_member(
+            update.effective_chat.id,
+            update.effective_user.id
+        )
+        return member.status in ("administrator", "creator")
+    except Exception:
+        return False
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        "🎁 TricksGiveaway готов!\n\n"
-        "Добавь меня в группу и выдай права администратора.\n"
-        "Команды для администраторов:\n"
-        "/giveaway Приз | 60\n"
-        "/end — завершить обычный розыгрыш\n"
-        "/lucky 3 — шанс выигрыша 3% за платное сообщение\n"
-        "/endlucky — остановить Lucky Message"
+        "🎁 TricksGiveaway\n\n"
+        "Команды для администраторов группы:\n"
+        "/giveaway Приз | 60 — розыгрыш на 60 минут\n"
+        "/end — завершить розыгрыш\n"
+        "/lucky 3 — Lucky Message с шансом 3%\n"
+        "/endlucky — остановить Lucky Message\n\n"
+        "Участники нажимают кнопку «Участвовать»."
     )
 
 
-async def new_giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not await is_admin(update, context):
-        return
+async def finish_giveaway(context, chat_id):
+    with connect() as con:
+        row = con.execute(
+            "SELECT prize FROM giveaways WHERE chat_id=? AND active=1",
+            (chat_id,)
+        ).fetchone()
 
-    text = " ".join(context.args)
-    if "|" not in text:
-        await update.message.reply_text(
-            "Формат: /giveaway Название приза | минуты\n"
-            "Например: /giveaway Telegram Gift | 60"
+        if not row:
+            return
+
+        users = con.execute(
+            "SELECT user_id, name FROM participants WHERE chat_id=?",
+            (chat_id,)
+        ).fetchall()
+
+        con.execute(
+            "UPDATE giveaways SET active=0 WHERE chat_id=?",
+            (chat_id,)
+        )
+
+    jobs = context.job_queue.get_jobs_by_name(f"giveaway_{chat_id}")
+    for job in jobs:
+        if job is not context.job:
+            job.schedule_removal()
+
+    if not users:
+        await context.bot.send_message(
+            chat_id, f"Розыгрыш завершён.\nПриз: {html.escape(row[0])}\nУчастников нет."
         )
         return
 
-    prize, minutes = text.rsplit("|", 1)
-    try:
-        minutes = int(minutes.strip())
-        if minutes < 1:
-            raise ValueError
-    except ValueError:
-        await update.message.reply_text("Укажи длительность в минутах.")
-        return
-
-    chat_id = update.effective_chat.id
-    giveaway_id = update.message.message_id
-    end_time = datetime.now(timezone.utc) + timedelta(minutes=minutes)
-
-    giveaways[chat_id] = {
-        "id": giveaway_id, "prize": prize.strip(),
-        "end": end_time
-    }
-
-    keyboard = [[InlineKeyboardButton(
-        "🎁 Участвовать", callback_data=f"join:{giveaway_id}"
-    )]]
-
-    msg = await update.message.reply_text(
-        f"🎉 РОЗЫГРЫШ НАЧАЛСЯ!\n\n"
-        f"Приз: {prize.strip()}\n"
-        f"Участников: 0\n"
-        f"Завершение: {end_time.strftime('%H:%M UTC')}",
-        reply_markup=InlineKeyboardMarkup(keyboard)
-    )
-    giveaways[chat_id]["message_id"] = msg.message_id
-
-    context.job_queue.run_once(
-        finish_giveaway, minutes * 60,
-        data={"chat_id": chat_id, "giveaway_id": giveaway_id},
-        name=f"giveaway_{chat_id}"
-    )
-
-
-async def join_giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    chat_id = query.message.chat_id
-    user_id = query.from_user.id
-    giveaway_id = int(query.data.split(":")[1])
-
-    current = giveaways.get(chat_id)
-    if not current or current["id"] != giveaway_id:
-        await query.answer("Розыгрыш уже завершён.", show_alert=True)
-        return
-
-    try:
-        db.execute(
-            "INSERT INTO participants VALUES (?, ?, ?)",
-            (chat_id, giveaway_id, user_id)
-        )
-        db.commit()
-    except sqlite3.IntegrityError:
-        await query.answer("Ты уже участвуешь!", show_alert=True)
-        return
-
-    count = db.execute(
-        "SELECT COUNT(*) FROM participants WHERE chat_id=? AND giveaway_id=?",
-        (chat_id, giveaway_id)
-    ).fetchone()[0]
-
-    await query.edit_message_text(
-        f"🎉 РОЗЫГРЫШ!\n\nПриз: {current['prize']}\n"
-        f"Участников: {count}\n"
-        f"Завершение: {current['end'].strftime('%H:%M UTC')}",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("🎁 Участвовать", callback_data=f"join:{giveaway_id}")
-        ]])
-    )
-
-
-async def finish_giveaway(context: ContextTypes.DEFAULT_TYPE):
-    data = context.job.data
-    chat_id = data["chat_id"]
-    giveaway_id = data["giveaway_id"]
-    current = giveaways.get(chat_id)
-
-    if not current or current["id"] != giveaway_id:
-        return
-
-    rows = db.execute(
-        "SELECT user_id FROM participants WHERE chat_id=? AND giveaway_id=?",
-        (chat_id, giveaway_id)
-    ).fetchall()
-
-    if rows:
-        winner = random.choice(rows)[0]
-        result = f"🏆 Победитель: <a href='tg://user?id={winner}'>победитель</a>!"
-    else:
-        result = "Участников не было — победитель не определён."
+    winner = random.choice(users)
+    mention = f'<a href="tg://user?id={winner[0]}">{html.escape(winner[1])}</a>'
 
     await context.bot.send_message(
         chat_id,
-        f"🎊 РОЗЫГРЫШ ЗАВЕРШЁН!\nПриз: {current['prize']}\n{result}",
-        parse_mode="HTML"
+        f"🏆 Розыгрыш завершён!\n"
+        f"🎁 Приз: {html.escape(row[0])}\n"
+        f"Победитель: {mention}",
+        parse_mode=ParseMode.HTML
     )
-    giveaways.pop(chat_id, None)
 
 
-async def end_giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def giveaway_timer(context):
+    await finish_giveaway(context, context.job.data)
+
+
+async def giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update, context):
+        await update.message.reply_text("Команда доступна только администраторам.")
         return
+
+    raw = update.message.text.partition(" ")[2]
+    parts = raw.split("|", 1)
+
+    if len(parts) != 2:
+        await update.message.reply_text(
+            "Формат: /giveaway Приз | 60"
+        )
+        return
+
+    prize = parts[0].strip()
+    try:
+        minutes = int(parts[1].strip())
+        if not prize or not 1 <= minutes <= 10080:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "Укажи приз и длительность от 1 до 10080 минут."
+        )
+        return
+
     chat_id = update.effective_chat.id
-    current = giveaways.get(chat_id)
-    if not current:
-        await update.message.reply_text("Активного розыгрыша нет.")
-        return
+    ends_at = datetime.now(timezone.utc).timestamp() + minutes * 60
+
+    with connect() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO giveaways(chat_id,prize,ends_at,active) "
+            "VALUES(?,?,?,1)",
+            (chat_id, prize, ends_at)
+        )
+        con.execute("DELETE FROM participants WHERE chat_id=?", (chat_id,))
 
     for job in context.job_queue.get_jobs_by_name(f"giveaway_{chat_id}"):
         job.schedule_removal()
 
-    await finish_giveaway(
-        type("JobContext", (), {"job": type("Job", (), {
-            "data": {"chat_id": chat_id, "giveaway_id": current["id"]}
-        })()})()
+    context.job_queue.run_once(
+        giveaway_timer,
+        minutes * 60,
+        data=chat_id,
+        name=f"giveaway_{chat_id}"
+    )
+
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("🎉 Участвовать", callback_data="join")
+    ]])
+
+    await update.message.reply_text(
+        f"🎁 Розыгрыш начался!\n"
+        f"Приз: {html.escape(prize)}\n"
+        f"Длительность: {minutes} мин.",
+        reply_markup=keyboard,
+        parse_mode=ParseMode.HTML
     )
 
 
-async def start_lucky(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def join(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    chat_id = query.message.chat_id
+    user = query.from_user
+
+    with connect() as con:
+        active = con.execute(
+            "SELECT active FROM giveaways WHERE chat_id=?",
+            (chat_id,)
+        ).fetchone()
+
+        if not active or not active[0]:
+            await query.answer("Розыгрыш уже завершён.", show_alert=True)
+            return
+
+        con.execute(
+            "INSERT OR IGNORE INTO participants(chat_id,user_id,name) VALUES(?,?,?)",
+            (chat_id, user.id, user.full_name)
+        )
+
+        added = con.execute(
+            "SELECT changes()"
+        ).fetchone()[0]
+
+    await query.answer(
+        "Ты участвуешь!" if added else "Ты уже участвуешь!",
+        show_alert=True
+    )
+
+
+async def end_giveaway(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update, context):
+        await update.message.reply_text("Только для администраторов.")
         return
+
+    chat_id = update.effective_chat.id
+    with connect() as con:
+        row = con.execute(
+            "SELECT active FROM giveaways WHERE chat_id=?",
+            (chat_id,)
+        ).fetchone()
+
+    if not row or not row[0]:
+        await update.message.reply_text("Активного розыгрыша нет.")
+        return
+
+    await finish_giveaway(context, chat_id)
+
+
+async def lucky_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await is_admin(update, context):
+        await update.message.reply_text("Только для администраторов.")
+        return
+
     try:
         chance = int(context.args[0])
         if not 1 <= chance <= 5:
             raise ValueError
     except (ValueError, IndexError):
-        await update.message.reply_text("Формат: /lucky 3 (от 1 до 5%)")
+        await update.message.reply_text("Формат: /lucky 3 (от 1 до 5)")
         return
 
-    lucky[update.effective_chat.id] = chance
+    chat_id = update.effective_chat.id
+    with connect() as con:
+        con.execute(
+            "INSERT OR REPLACE INTO lucky(chat_id,chance,active) VALUES(?,?,1)",
+            (chat_id, chance)
+        )
+
     await update.message.reply_text(
-        f"🍀 Lucky Message включён!\n"
-        f"Шанс выигрыша за каждое платное сообщение: {chance}%.\n"
-        f"Бесплатные сообщения не учитываются."
+        f"⭐ Lucky Message запущен!\n"
+        f"Шанс выигрыша: {chance}%.\n"
+        f"Засчитываются только сообщения, оплаченные Stars."
     )
 
 
-async def stop_lucky(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def lucky_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await is_admin(update, context):
+        await update.message.reply_text("Только для администраторов.")
         return
-    lucky.pop(update.effective_chat.id, None)
+
+    with connect() as con:
+        con.execute(
+            "UPDATE lucky SET active=0 WHERE chat_id=?",
+            (update.effective_chat.id,)
+        )
+
     await update.message.reply_text("Lucky Message остановлен.")
 
 
 async def paid_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     message = update.effective_message
-    chat_id = update.effective_chat.id
-    chance = lucky.get(chat_id)
-
-    if not chance or not message or not message.paid_star_count:
+    if not message or not message.from_user:
         return
 
-    try:
-        db.execute(
-            "INSERT INTO paid_messages VALUES (?, ?)",
+    stars = message.paid_star_count or 0
+    if stars <= 0:
+        return
+
+    chat_id = message.chat_id
+    user = message.from_user
+
+    with connect() as con:
+        campaign = con.execute(
+            "SELECT chance FROM lucky WHERE chat_id=? AND active=1",
+            (chat_id,)
+        ).fetchone()
+
+        if not campaign:
+            return
+
+        con.execute(
+            "INSERT OR IGNORE INTO paid_messages(chat_id,message_id) VALUES(?,?)",
             (chat_id, message.message_id)
         )
-        db.commit()
-    except sqlite3.IntegrityError:
-        return
 
-    if random.random() < chance / 100:
-        lucky.pop(chat_id, None)
-        user = message.from_user
-        name = user.full_name if user else "Участник"
-        await message.reply_text(
-            f"🍀🎉 ПОБЕДИТЕЛЬ LUCKY MESSAGE!\n"
-            f"{name} выиграл! Поздравляем!"
+        if con.execute("SELECT changes()").fetchone()[0] == 0:
+            return
+
+    chance = campaign[0]
+
+    if random.randint(1, 100) <= chance:
+        with connect() as con:
+            con.execute(
+                "UPDATE lucky SET active=0 WHERE chat_id=?",
+                (chat_id,)
+            )
+
+        mention = (
+            f'<a href="tg://user?id={user.id}">'
+            f'{html.escape(user.full_name)}</a>'
         )
+
+        await message.reply_text(
+            f"🍀 <b>LUCKY MESSAGE!</b>\n"
+            f"Победитель: {mention}\n"
+            f"Оплаченное сообщение: {stars} ⭐",
+            parse_mode=ParseMode.HTML
+        )
+
+
+async def restore_giveaways(application):
+    now = datetime.now(timezone.utc).timestamp()
+
+    with connect() as con:
+        rows = con.execute(
+            "SELECT chat_id, ends_at FROM giveaways WHERE active=1"
+        ).fetchall()
+
+    for chat_id, ends_at in rows:
+        delay = max(1, ends_at - now)
+        application.job_queue.run_once(
+            giveaway_timer,
+            delay,
+            data=chat_id,
+            name=f"giveaway_{chat_id}"
+        )
+
+
+async def on_startup(application):
+    await restore_giveaways(application)
+
+
+async def errors(update, context):
+    logging.exception("Bot error:", exc_info=context.error)
 
 
 def main():
-    if not TOKEN:
-        raise RuntimeError("Добавь BOT_TOKEN в Environment Variables")
+    setup_db()
 
-    app = Application.builder().token(TOKEN).build()
+    app = (
+        Application.builder()
+        .token(TOKEN)
+        .post_init(on_startup)
+        .build()
+    )
+
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("giveaway", new_giveaway))
+    app.add_handler(CommandHandler("giveaway", giveaway))
     app.add_handler(CommandHandler("end", end_giveaway))
-    app.add_handler(CommandHandler("lucky", start_lucky))
-    app.add_handler(CommandHandler("endlucky", stop_lucky))
-    app.add_handler(CallbackQueryHandler(join_giveaway, pattern=r"^join:"))
+    app.add_handler(CommandHandler("lucky", lucky_start))
+    app.add_handler(CommandHandler("endlucky", lucky_stop))
+    app.add_handler(CallbackQueryHandler(join, pattern="^join$"))
     app.add_handler(MessageHandler(filters.ALL, paid_message))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    app.add_error_handler(errors)
+
+    base_url = os.environ["RENDER_EXTERNAL_URL"].rstrip("/")
+    port = int(os.environ.get("PORT", "10000"))
+    path = hashlib.sha256(TOKEN.encode()).hexdigest()
+    secret = path
+
+    app.run_webhook(
+        listen="0.0.0.0",
+        port=port,
+        url_path=path,
+        webhook_url=f"{base_url}/{path}",
+        secret_token=secret,
+        allowed_updates=Update.ALL_TYPES
+    )
 
 
 if __name__ == "__main__":
