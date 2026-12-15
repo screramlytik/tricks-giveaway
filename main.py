@@ -1,6 +1,5 @@
 
 import os
-import re
 import random
 import secrets
 import hashlib
@@ -27,21 +26,17 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 TOKEN = os.getenv("BOT_TOKEN")
+
 if not TOKEN:
     raise RuntimeError("Не задана переменная BOT_TOKEN")
 
-# Данные хранятся в памяти процесса.
-# При перезапуске Render они сбрасываются.
 giveaways = {}
 lucky_chances = {}
 
 
-def get_chat_and_user(update):
-    return update.effective_chat, update.effective_user
-
-
 async def check_admin(update, context):
-    chat, user = get_chat_and_user(update)
+    chat = update.effective_chat
+    user = update.effective_user
     message = update.effective_message
 
     if not chat or not message:
@@ -50,39 +45,33 @@ async def check_admin(update, context):
     if chat.type not in ("group", "supergroup"):
         return False, "Команда должна быть отправлена в группе."
 
-    # Анонимный администратор отправляет сообщение от имени группы.
     if message.sender_chat and message.sender_chat.id == chat.id:
-        return True, "Анонимный администратор группы."
+        return True, "Анонимный администратор."
 
     if not user:
-        return False, "Не удалось определить отправителя."
+        return False, "Не удалось определить пользователя."
 
     try:
         member = await context.bot.get_chat_member(chat.id, user.id)
-        is_admin = member.status in ("administrator", "creator")
-        return is_admin, f"Ваш статус: {member.status}"
-
+        return (
+            member.status in ("administrator", "creator"),
+            f"Ваш статус: {member.status}"
+        )
     except Exception as error:
         logger.exception("Admin check failed")
-        return False, f"Ошибка Telegram: {type(error).__name__}: {error}"
+        return False, f"Ошибка: {type(error).__name__}: {error}"
 
 
 async def checkadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat, user = get_chat_and_user(update)
+    chat = update.effective_chat
+    user = update.effective_user
     message = update.effective_message
 
     if not chat or not message:
         return
 
     if chat.type not in ("group", "supergroup"):
-        await message.reply_text("Отправь /checkadmin в самой группе.")
-        return
-
-    if message.sender_chat and message.sender_chat.id == chat.id:
-        await message.reply_text(
-            f"Чат ID: {chat.id}\n"
-            "Команда отправлена от имени группы."
-        )
+        await message.reply_text("Отправь команду в группе.")
         return
 
     if not user:
@@ -96,35 +85,27 @@ async def checkadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Проверка администратора:\n"
             f"Ваш ID: {user.id}\n"
             f"Чат ID: {chat.id}\n"
-            f"Тип чата: {chat.type}\n"
-            f"Статус: {member.status}\n"
-            f"Имя: {user.full_name}"
+            f"Статус: {member.status}"
         )
-
     except Exception as error:
-        logger.exception("Diagnostic failed")
         await message.reply_text(
-            "Ошибка проверки администратора:\n"
-            f"{type(error).__name__}: {error}"
+            f"Ошибка проверки: {type(error).__name__}: {error}"
         )
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
-        "Привет! Я бот для розыгрышей TricksGiveaway.\n\n"
+        "Привет! Я TricksGiveaway.\n\n"
         "Команды:\n"
-        "/checkadmin — проверить права администратора\n"
+        "/checkadmin — проверка администратора\n"
         "/giveaway Приз | Минуты — создать розыгрыш\n"
         "/endgiveaway — завершить розыгрыш\n"
-        "/luckystart 1 — включить Lucky Message с шансом 1%\n"
-        "/luckystop — выключить Lucky Message"
+        "/lucky 2 — включить Lucky с шансом 2%\n"
+        "/luckystop — выключить Lucky"
     )
 
 
-async def giveaway_command(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def giveaway_command(update, context):
     message = update.effective_message
     chat = update.effective_chat
 
@@ -136,34 +117,26 @@ async def giveaway_command(
         )
         return
 
-    if not context.args:
-        await message.reply_text(
-            "Формат:\n/giveaway Приз | Минуты\n\n"
-            "Пример:\n/giveaway 100 Stars | 5"
-        )
-        return
-
     raw = message.text.partition(" ")[2].strip()
 
     if "|" not in raw:
         await message.reply_text(
-            "Используй формат:\n/giveaway Приз | 5"
+            "Формат: /giveaway Приз | 5"
         )
         return
 
     prize, minutes_text = raw.rsplit("|", 1)
-    prize = prize.strip()
 
     try:
         minutes = int(minutes_text.strip())
     except ValueError:
-        await message.reply_text("Время должно быть числом минут.")
+        await message.reply_text("Укажи время числом.")
         return
 
+    prize = prize.strip()
+
     if not prize or minutes < 1 or minutes > 10080:
-        await message.reply_text(
-            "Укажи приз и время от 1 до 10080 минут."
-        )
+        await message.reply_text("Проверь приз и время.")
         return
 
     giveaway_id = secrets.token_hex(5)
@@ -187,8 +160,7 @@ async def giveaway_command(
     sent = await message.reply_text(
         f"🎉 РОЗЫГРЫШ НАЧАЛСЯ!\n\n"
         f"Приз: {prize}\n"
-        f"Время: {minutes} мин.\n\n"
-        "Нажимай кнопку ниже, чтобы участвовать!",
+        f"Время: {minutes} минут",
         reply_markup=keyboard
     )
 
@@ -202,10 +174,7 @@ async def giveaway_command(
     )
 
 
-async def join_giveaway(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def join_giveaway(update, context):
     query = update.callback_query
     await query.answer()
 
@@ -213,17 +182,10 @@ async def join_giveaway(
     giveaway = giveaways.get(giveaway_id)
 
     if not giveaway or not giveaway["active"]:
-        await query.answer(
-            "Этот розыгрыш уже завершён.",
-            show_alert=True
-        )
+        await query.answer("Розыгрыш завершён.", show_alert=True)
         return
 
-    if query.message.chat.id != giveaway["chat_id"]:
-        return
-
-    user = query.from_user
-    giveaway["participants"].add(user.id)
+    giveaway["participants"].add(query.from_user.id)
 
     await query.answer(
         "Ты участвуешь в розыгрыше!",
@@ -231,11 +193,8 @@ async def join_giveaway(
     )
 
 
-async def finish_giveaway_job(
-    context: ContextTypes.DEFAULT_TYPE
-):
-    giveaway_id = context.job.data
-    await finish_giveaway(context, giveaway_id)
+async def finish_giveaway_job(context):
+    await finish_giveaway(context, context.job.data)
 
 
 async def finish_giveaway(context, giveaway_id):
@@ -245,7 +204,6 @@ async def finish_giveaway(context, giveaway_id):
         return
 
     giveaway["active"] = False
-
     participants = list(giveaway["participants"])
     chat_id = giveaway["chat_id"]
 
@@ -256,38 +214,29 @@ async def finish_giveaway(context, giveaway_id):
             reply_markup=None
         )
     except Exception:
-        logger.exception("Could not remove giveaway button")
+        logger.exception("Button removal failed")
 
     if not participants:
         await context.bot.send_message(
-            chat_id=chat_id,
-            text=(
-                f"Розыгрыш завершён.\n"
-                f"Приз: {giveaway['prize']}\n"
-                "Участников нет."
-            )
+            chat_id,
+            f"Розыгрыш завершён. Приз: {giveaway['prize']}\n"
+            "Участников нет."
         )
         return
 
     winner_id = random.choice(participants)
 
     await context.bot.send_message(
-        chat_id=chat_id,
-        text=(
-            "🏆 РОЗЫГРЫШ ЗАВЕРШЁН!\n\n"
-            f"Приз: {giveaway['prize']}\n"
-            f"Победитель: <a href=\"tg://user?id={winner_id}\">пользователь</a>\n"
-            f"Участников: {len(participants)}\n\n"
-            "Поздравляем!"
-        ),
+        chat_id,
+        f"🏆 РОЗЫГРЫШ ЗАВЕРШЁН!\n\n"
+        f"Приз: {giveaway['prize']}\n"
+        f"Победитель: <a href=\"tg://user?id={winner_id}\">пользователь</a>\n"
+        f"Участников: {len(participants)}",
         parse_mode="HTML"
     )
 
 
-async def endgiveaway(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def endgiveaway(update, context):
     message = update.effective_message
     chat = update.effective_chat
 
@@ -300,8 +249,7 @@ async def endgiveaway(
         return
 
     active = [
-        giveaway_id
-        for giveaway_id, giveaway in giveaways.items()
+        gid for gid, giveaway in giveaways.items()
         if giveaway["chat_id"] == chat.id and giveaway["active"]
     ]
 
@@ -319,10 +267,7 @@ async def endgiveaway(
     await finish_giveaway(context, giveaway_id)
 
 
-async def luckystart(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def lucky_start(update, context):
     message = update.effective_message
     chat = update.effective_chat
 
@@ -336,7 +281,7 @@ async def luckystart(
 
     if not context.args:
         await message.reply_text(
-            "Укажи шанс от 1 до 5.\nПример: /luckystart 2"
+            "Укажи шанс от 1 до 5.\nПример: /lucky 2"
         )
         return
 
@@ -354,15 +299,11 @@ async def luckystart(
     await message.reply_text(
         f"🍀 Lucky Message включён!\n"
         f"Шанс выигрыша: {chance}%\n\n"
-        "Засчитываются только сообщения, для которых Telegram "
-        "передал информацию об оплате Stars."
+        "Ожидаются платные сообщения Telegram Stars."
     )
 
 
-async def luckystop(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def lucky_stop(update, context):
     message = update.effective_message
     chat = update.effective_chat
 
@@ -375,13 +316,11 @@ async def luckystop(
         return
 
     lucky_chances.pop(chat.id, None)
+
     await message.reply_text("Lucky Message выключен.")
 
 
-async def paid_message(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE
-):
+async def paid_message(update, context):
     message = update.effective_message
     chat = update.effective_chat
 
@@ -389,16 +328,17 @@ async def paid_message(
         return
 
     chance = lucky_chances.get(chat.id)
+
     if not chance:
         return
 
-    # Telegram должен передать количество оплаченных Stars.
     paid_stars = getattr(message, "paid_star_count", 0) or 0
 
     if paid_stars <= 0:
         return
 
     user = message.from_user
+
     if not user or user.is_bot:
         return
 
@@ -417,16 +357,18 @@ def main():
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("checkadmin", checkadmin))
+
     app.add_handler(CommandHandler("giveaway", giveaway_command))
     app.add_handler(CommandHandler("endgiveaway", endgiveaway))
-    app.add_handler(CommandHandler("luckystart", luckystart))
-    app.add_handler(CommandHandler("luckystop", luckystop))
+
+    app.add_handler(CommandHandler("lucky", lucky_start))
+    app.add_handler(CommandHandler("luckystart", lucky_start))
+    app.add_handler(CommandHandler("luckystop", lucky_stop))
 
     app.add_handler(
         CallbackQueryHandler(join_giveaway, pattern=r"^join:")
     )
 
-    # Отдельная группа обработчиков для сообщений, включая платные.
     app.add_handler(
         MessageHandler(filters.ALL, paid_message),
         group=1
