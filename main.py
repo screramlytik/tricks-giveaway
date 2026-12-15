@@ -62,7 +62,7 @@ async def check_admin(update, context):
         return False, f"Ошибка: {type(error).__name__}: {error}"
 
 
-async def checkadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def checkadmin(update, context):
     chat = update.effective_chat
     user = update.effective_user
     message = update.effective_message
@@ -93,14 +93,14 @@ async def checkadmin(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(update, context):
     await update.effective_message.reply_text(
         "Привет! Я TricksGiveaway.\n\n"
         "Команды:\n"
         "/checkadmin — проверка администратора\n"
         "/giveaway Приз | Минуты — создать розыгрыш\n"
         "/endgiveaway — завершить розыгрыш\n"
-        "/lucky 2 — включить Lucky с шансом 2%\n"
+        "/lucky 2 — включить NFT Lucky с шансом 2%\n"
         "/luckystop — выключить Lucky"
     )
 
@@ -120,9 +120,7 @@ async def giveaway_command(update, context):
     raw = message.text.partition(" ")[2].strip()
 
     if "|" not in raw:
-        await message.reply_text(
-            "Формат: /giveaway Приз | 5"
-        )
+        await message.reply_text("Формат: /giveaway Приз | 5")
         return
 
     prize, minutes_text = raw.rsplit("|", 1)
@@ -297,9 +295,15 @@ async def lucky_start(update, context):
     lucky_chances[chat.id] = chance
 
     await message.reply_text(
-        f"🍀 Lucky Message включён!\n"
-        f"Шанс выигрыша: {chance}%\n\n"
-        "Ожидаются платные сообщения Telegram Stars."
+        "💎 PREMIUM NFT LUCKY\n"
+        "━━━━━━━━━━━━━━━━━━\n\n"
+        "✨ Розыгрыш NFT активирован!\n\n"
+        "🎁 Каждое платное сообщение за Telegram Stars "
+        "даёт шанс на победу.\n\n"
+        f"🏆 Шанс выиграть NFT: {chance}%\n\n"
+        "🍀 Испытай удачу. Возможно, следующий NFT "
+        "достанется именно тебе!\n"
+        "━━━━━━━━━━━━━━━━━━"
     )
 
 
@@ -317,7 +321,12 @@ async def lucky_stop(update, context):
 
     lucky_chances.pop(chat.id, None)
 
-    await message.reply_text("Lucky Message выключен.")
+    await message.reply_text(
+        "💎 PREMIUM NFT LUCKY\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⛔ Розыгрыш временно остановлен.\n"
+        "━━━━━━━━━━━━━━━━━━"
+    )
 
 
 async def paid_message(update, context):
@@ -344,10 +353,15 @@ async def paid_message(update, context):
 
     if random.randint(1, 100) <= chance:
         await message.reply_text(
-            "🍀 ПОБЕДА В LUCKY MESSAGE!\n\n"
-            f"Победитель: {user.mention_html()}\n"
-            f"Оплачено Stars: {paid_stars}\n\n"
-            "Поздравляем!",
+            "👑 PREMIUM NFT WINNER\n"
+            "━━━━━━━━━━━━━━━━━━\n\n"
+            "🎉 НЕВЕРОЯТНО! У НАС ПОБЕДИТЕЛЬ!\n\n"
+            f"💎 Победитель: {user.mention_html()}\n"
+            f"⭐ Оплачено: {paid_stars} Stars\n\n"
+            "🏆 Удача выбрала тебя!\n"
+            "🎁 Твой NFT-приз ждёт тебя!\n\n"
+            "━━━━━━━━━━━━━━━━━━\n"
+            "✨ CONGRATULATIONS!",
             parse_mode="HTML"
         )
 
